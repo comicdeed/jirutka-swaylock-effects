@@ -1835,6 +1835,19 @@ static void end_allow_fade_period(void *data) {
 	if (state->args.allow_fade) {
 		state->args.allow_fade = false;
 	}
+	struct swaylock_surface *surface;
+	wl_list_for_each(surface, &state->surfaces, link) {
+		bool was_incomplete = !fade_is_complete(&surface->fade);
+		surface->fade.current_time = surface->fade.target_time;
+		if (surface->screencopy.original_image != NULL) {
+			cairo_surface_destroy(surface->screencopy.original_image);
+			surface->screencopy.original_image = NULL;
+		}
+		if (was_incomplete && surface->width > 0 && surface->height > 0) {
+			render_frame_background(surface, true);
+			render_frame(surface);
+		}
+	}
 }
 
 static void end_grace_period(void *data) {
