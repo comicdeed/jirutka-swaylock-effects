@@ -2098,6 +2098,13 @@ int main(int argc, char **argv) {
 				iter_image->cairo_surface, &state, 1);
 	}
 
+	state.eventloop = loop_create();
+	loop_add_fd(state.eventloop, wl_display_get_fd(state.display), POLLIN,
+			display_in, NULL);
+	loop_add_fd(state.eventloop, get_comm_reply_fd(), POLLIN, comm_in, NULL);
+	loop_add_fd(state.eventloop, sigusr_fds[0], POLLIN, term_in, NULL);
+	signal(SIGUSR1, do_sigusr);
+
 	if (state.ext_session_lock_manager_v1) {
 		swaylock_log(LOG_DEBUG, "Using ext-session-lock-v1");
 		state.ext_session_lock_v1 = ext_session_lock_manager_v1_lock(state.ext_session_lock_manager_v1);
@@ -2131,15 +2138,6 @@ int main(int argc, char **argv) {
 			break;
 		}
 	}
-
-	state.eventloop = loop_create();
-	loop_add_fd(state.eventloop, wl_display_get_fd(state.display), POLLIN,
-			display_in, NULL);
-
-	loop_add_fd(state.eventloop, get_comm_reply_fd(), POLLIN, comm_in, NULL);
-
-	loop_add_fd(state.eventloop, sigusr_fds[0], POLLIN, term_in, NULL);
-	signal(SIGUSR1, do_sigusr);
 
 	loop_add_timer(state.eventloop, 1000, timer_render, &state);
 

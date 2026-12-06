@@ -151,6 +151,9 @@ void loop_add_fd(struct loop *loop, int fd, short mask,
 
 struct loop_timer *loop_add_timer(struct loop *loop, int ms,
 		void (*callback)(void *data), void *data) {
+	if (!loop) {
+		return NULL;
+	}
 	struct loop_timer *timer = calloc(1, sizeof(struct loop_timer));
 	if (!timer) {
 		swaylock_log(LOG_ERROR, "Unable to allocate memory for timer");
@@ -193,6 +196,9 @@ bool loop_remove_fd(struct loop *loop, int fd) {
 }
 
 bool loop_remove_timer(struct loop *loop, struct loop_timer *remove) {
+	if (!loop) {
+		return false;
+	}
 	struct loop_timer *timer = NULL, *tmp_timer = NULL;
 	wl_list_for_each_safe(timer, tmp_timer, &loop->timers, link) {
 		if (timer == remove) {
