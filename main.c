@@ -719,13 +719,15 @@ static void handle_wl_output_done(void *data, struct wl_output *output) {
 	struct swaylock_state *state = surface->state;
 
 	static bool has_printed_screencopy_error = false;
-	if (state->screencopy_manager) {
+	bool want_screencopy = (state->args.screenshots || state->args.fade_in > 0) &&
+			!state->ext_session_lock_v1 && !state->run_display;
+	if (want_screencopy && state->screencopy_manager) {
 		surface->screencopy_frame = zwlr_screencopy_manager_v1_capture_output(
 				state->screencopy_manager, false, surface->output);
 		zwlr_screencopy_frame_v1_add_listener(surface->screencopy_frame,
 				&screencopy_frame_listener, surface);
 		surface->events_pending += 1;
-	} else if (!has_printed_screencopy_error) {
+	} else if (want_screencopy && !has_printed_screencopy_error) {
 		swaylock_log(LOG_INFO, "Compositor does not support screencopy manager, "
 				"screenshots / fade-in will not work");
 		state->args.screenshots = false;
@@ -1869,6 +1871,83 @@ static bool any_surface_events_pending(struct swaylock_state *state) {
 	return false;
 }
 
+static void wait_for_prelock_events(struct swaylock_state *state, int timeout_ms) {
+	if (wl_display_roundtrip(state->display) == -1) {
+		return;
+	}
+	if (!any_surface_events_pending(state)) {
+		return;
+	}
+
+	struct timespec now, deadline;
+	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	deadline.tv_sec += timeout_ms / 1000;
+	deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+	if (deadline.tv_nsec >= 1000000000L) {
+		deadline.tv_sec += 1;
+		deadline.tv_nsec -= 1000000000L;
+	}
+
+	int wl_fd = wl_display_get_fd(state->display);
+	while (any_surface_events_pending(state)) {
+		while (wl_display_prepare_read(state->display) != 0) {
+			if (wl_display_dispatch_pending(state->display) == -1) {
+				return;
+			}
+			if (!any_surface_events_pending(state)) {
+				return;
+			}
+		}
+		if (wl_display_flush(state->display) == -1 && errno != EAGAIN) {
+			wl_display_cancel_read(state->display);
+			break;
+		}
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		int remaining = (int)((deadline.tv_sec - now.tv_sec) * 1000 +
+				(deadline.tv_nsec - now.tv_nsec) / 1000000L);
+		if (remaining <= 0) {
+			wl_display_cancel_read(state->display);
+			break;
+		}
+
+		struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
+		int ret = poll(&pfd, 1, remaining);
+		if (ret > 0) {
+			if (wl_display_read_events(state->display) == -1 ||
+					wl_display_dispatch_pending(state->display) == -1) {
+				break;
+			}
+		} else if (ret == 0) {
+			wl_display_cancel_read(state->display);
+			break;
+		} else {
+			wl_display_cancel_read(state->display);
+			if (errno != EINTR) {
+				break;
+			}
+		}
+	}
+
+	if (any_surface_events_pending(state)) {
+		swaylock_log(LOG_ERROR,
+				"Screencopy timed out after %d ms; locking without screenshot/fade-in",
+				timeout_ms);
+		state->args.screenshots = false;
+		state->args.fade_in = 0;
+		struct swaylock_surface *surface;
+		wl_list_for_each(surface, &state->surfaces, link) {
+			destroy_screencopy_buffer(surface);
+			if (surface->screencopy.image != NULL &&
+					surface->screencopy.image->cairo_surface == NULL) {
+				free(surface->screencopy.image);
+				surface->screencopy.image = NULL;
+			}
+			surface->events_pending = 0;
+		}
+	}
+}
+
 int main(int argc, char **argv) {
 	log_init(argc, argv);
 	initialize_pw_backend(argc, argv);
@@ -2002,12 +2081,7 @@ int main(int argc, char **argv) {
 	wl_list_for_each(surface, &state.surfaces, link) {
 		surface->events_pending += 1;
 	};
-
-	while (any_surface_events_pending(&state)) {
-		if (wl_display_roundtrip(state.display) == -1) {
-			break;
-		}
-	}
+	wait_for_prelock_events(&state, 250);
 
 	// Must daemonize before we run any effects, since effects use openmp
 	int daemonfd;
