@@ -358,6 +358,17 @@ static void create_surface(struct swaylock_surface *surface) {
 	}
 }
 
+static void notify_ready(struct swaylock_state *state) {
+	if (state->args.ready_fd < 0) {
+		return;
+	}
+	if (write(state->args.ready_fd, "\n", 1) != 1) {
+		swaylock_log(LOG_ERROR, "Failed to send readiness notification");
+	}
+	close(state->args.ready_fd);
+	state->args.ready_fd = -1;
+}
+
 static void initially_render_surface(struct swaylock_surface *surface) {
 	swaylock_log(LOG_DEBUG, "Surface for output %s ready", surface->output_name);
 	if (surface_is_opaque(surface) &&
@@ -373,6 +384,7 @@ static void initially_render_surface(struct swaylock_surface *surface) {
 	if (!surface->state->ext_session_lock_v1) {
 		render_frame_background(surface, true);
 		render_frame(surface);
+		notify_ready(surface->state);
 	}
 }
 
@@ -748,7 +760,8 @@ struct wl_output_listener _wl_output_listener = {
 };
 
 static void ext_session_lock_v1_handle_locked(void *data, struct ext_session_lock_v1 *lock) {
-	// Who cares
+	struct swaylock_state *state = data;
+	notify_ready(state);
 }
 
 static void ext_session_lock_v1_handle_finished(void *data, struct ext_session_lock_v1 *lock) {
@@ -1048,6 +1061,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		{"indicator-caps-lock", no_argument, NULL, 'l'},
 		{"line-uses-inside", no_argument, NULL, 'n'},
 		{"line-uses-ring", no_argument, NULL, 'r'},
+		{"ready-fd", required_argument, NULL, 'R'},
 		{"scaling", required_argument, NULL, 's'},
 		{"tiling", no_argument, NULL, 'T'},
 		{"no-unlock-indicator", no_argument, NULL, 'u'},
@@ -1277,7 +1291,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 	optind = 1;
 	while (1) {
 		int opt_idx = 0;
-		c = getopt_long(argc, argv, "c:deFfhi:SkKLlnrs:tuvC:", long_options,
+		c = getopt_long(argc, argv, "c:deFfhi:SkKLlnrR:s:tuvC:", long_options,
 				&opt_idx);
 		if (c == -1) {
 			break;
@@ -1352,6 +1366,23 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		case 'r':
 			if (line_mode) {
 				*line_mode = LM_RING;
+			}
+			break;
+		case 'R':
+			if (state) {
+				if (state->args.ready_fd >= 0) {
+					swaylock_log(LOG_ERROR, "--ready-fd / -R specified multiple times");
+					return 1;
+				}
+				char *endptr = NULL;
+				errno = 0;
+				long fd = strtol(optarg, &endptr, 10);
+				if (errno != 0 || optarg[0] == '\0' || *endptr != '\0' ||
+						fd < 0 || fd > INT32_MAX) {
+					swaylock_log(LOG_ERROR, "Invalid --ready-fd value: %s", optarg);
+					return 1;
+				}
+				state->args.ready_fd = (int)fd;
 			}
 			break;
 		case 's':
@@ -1967,6 +1998,7 @@ int main(int argc, char **argv) {
 		.override_indicator_x_position = false,
 		.override_indicator_y_position = false,
 		.ignore_empty = false,
+		.ready_fd = -1,
 		.show_indicator = true,
 		.show_caps_lock_indicator = false,
 		.show_caps_lock_text = true,
