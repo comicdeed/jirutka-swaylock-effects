@@ -241,15 +241,47 @@ static void daemonize_done(void *fdptr) {
 	*fd = -1;
 }
 
+static void destroy_screencopy_buffer(struct swaylock_surface *surface) {
+	if (surface->screencopy_frame != NULL) {
+		zwlr_screencopy_frame_v1_destroy(surface->screencopy_frame);
+		surface->screencopy_frame = NULL;
+	}
+	if (surface->screencopy.buffer != NULL) {
+		wl_buffer_destroy(surface->screencopy.buffer);
+		surface->screencopy.buffer = NULL;
+	}
+	if (surface->screencopy.data != NULL) {
+		munmap(surface->screencopy.data,
+				(size_t)surface->screencopy.stride * surface->screencopy.height);
+		surface->screencopy.data = NULL;
+	}
+}
+
 static void destroy_surface(struct swaylock_surface *surface) {
 	swaylock_log(LOG_DEBUG, "Destroy surface for output %s", surface->output_name);
 
 	wl_list_remove(&surface->link);
+	destroy_screencopy_buffer(surface);
+	if (surface->screencopy.original_image != NULL) {
+		cairo_surface_destroy(surface->screencopy.original_image);
+		surface->screencopy.original_image = NULL;
+	}
+	if (surface->screencopy.image != NULL &&
+			surface->screencopy.image->cairo_surface == NULL) {
+		free(surface->screencopy.image);
+		surface->screencopy.image = NULL;
+	}
 	if (surface->layer_surface != NULL) {
 		zwlr_layer_surface_v1_destroy(surface->layer_surface);
 	}
 	if (surface->ext_session_lock_surface_v1 != NULL) {
 		ext_session_lock_surface_v1_destroy(surface->ext_session_lock_surface_v1);
+	}
+	if (surface->subsurface != NULL) {
+		wl_subsurface_destroy(surface->subsurface);
+	}
+	if (surface->child != NULL) {
+		wl_surface_destroy(surface->child);
 	}
 	if (surface->surface != NULL) {
 		wl_surface_destroy(surface->surface);
@@ -281,7 +313,8 @@ static bool surface_is_opaque(struct swaylock_surface *surface) {
 static void create_surface(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
 
-	if (state->args.allow_fade && state->args.fade_in) {
+	if (state->args.allow_fade && state->args.fade_in &&
+			surface->screencopy.original_image != NULL) {
 		surface->fade.target_time = state->args.fade_in;
 	}
 
@@ -543,6 +576,10 @@ static void handle_screencopy_frame_buffer(void *data,
 	struct wl_buffer *buf = create_shm_buffer(surface->state->shm, format, width, height, stride, &bufdata);
 	if (buf == NULL) {
 		free(image);
+		destroy_screencopy_buffer(surface);
+		surface->state->args.screenshots = false;
+		surface->state->args.fade_in = 0;
+		--surface->events_pending;
 		return;
 	}
 
@@ -553,6 +590,7 @@ static void handle_screencopy_frame_buffer(void *data,
 
 	surface->screencopy.image = image;
 	surface->screencopy.data = bufdata;
+	surface->screencopy.buffer = buf;
 
 	zwlr_screencopy_frame_v1_copy(frame, buf);
 }
@@ -618,16 +656,23 @@ static void handle_screencopy_frame_ready(void *data,
 			surface->screencopy.height,
 			surface->screencopy.stride,
 			surface->screencopy.transform);
+	destroy_screencopy_buffer(surface);
 	if (image == NULL) {
 		swaylock_log(LOG_ERROR, "Failed to create image from screenshot");
 		state->args.screenshots = false;
 		state->args.fade_in = 0; // Fade in is not possible without screenshot
+		free(surface->screencopy.image);
+		surface->screencopy.image = NULL;
 	} else  {
 		surface->screencopy.original_image = cairo_surface_duplicate(image);
 		surface->screencopy.image->cairo_surface = image;
 		if (state->args.screenshots) {
 			swaylock_log(LOG_DEBUG, "Loaded screenshot for output %s", surface->output_name);
 			wl_list_insert(&state->images, &surface->screencopy.image->link);
+		} else {
+			cairo_surface_destroy(image);
+			free(surface->screencopy.image);
+			surface->screencopy.image = NULL;
 		}
 	}
 
@@ -639,6 +684,9 @@ static void handle_screencopy_frame_failed(void *data,
 	swaylock_trace();
 	struct swaylock_surface *surface = data;
 	swaylock_log(LOG_ERROR, "Screencopy failed");
+	destroy_screencopy_buffer(surface);
+	free(surface->screencopy.image);
+	surface->screencopy.image = NULL;
 	surface->state->args.screenshots = false;
 	surface->state->args.fade_in = 0; // Fade in is not possible without screenshot
 
@@ -1811,6 +1859,16 @@ void log_init(int argc, char **argv) {
 	swaylock_log_init(LOG_ERROR);
 }
 
+static bool any_surface_events_pending(struct swaylock_state *state) {
+	struct swaylock_surface *surface;
+	wl_list_for_each(surface, &state->surfaces, link) {
+		if (surface->events_pending > 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int main(int argc, char **argv) {
 	log_init(argc, argv);
 	initialize_pw_backend(argc, argv);
@@ -1945,9 +2003,9 @@ int main(int argc, char **argv) {
 		surface->events_pending += 1;
 	};
 
-	wl_list_for_each(surface, &state.surfaces, link) {
-		while (surface->events_pending > 0) {
-			wl_display_roundtrip(state.display);
+	while (any_surface_events_pending(&state)) {
+		if (wl_display_roundtrip(state.display) == -1) {
+			break;
 		}
 	}
 
@@ -1994,9 +2052,9 @@ int main(int argc, char **argv) {
 		create_surface(surface);
 	}
 
-	wl_list_for_each(surface, &state.surfaces, link) {
-		while (surface->events_pending > 0) {
-			wl_display_roundtrip(state.display);
+	while (any_surface_events_pending(&state)) {
+		if (wl_display_roundtrip(state.display) == -1) {
+			break;
 		}
 	}
 
