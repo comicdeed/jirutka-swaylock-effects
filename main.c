@@ -272,6 +272,8 @@ static void destroy_surface(struct swaylock_surface *surface) {
 	swaylock_log(LOG_DEBUG, "Destroy surface for output %s", surface->output_name);
 
 	wl_list_remove(&surface->link);
+	surface->prerendered_buffer = NULL;
+	surface->prerendered_indicator = NULL;
 	destroy_screencopy_buffer(surface);
 	free_surface_scaled_images(surface);
 	if (surface->screencopy.original_image != NULL) {
@@ -330,7 +332,9 @@ static void create_surface(struct swaylock_surface *surface) {
 		surface->fade.target_time = state->args.fade_in;
 	}
 
-	surface->image = select_image(state, surface);
+	if (!surface->image) {
+		surface->image = select_image(state, surface);
+	}
 
 	surface->surface = wl_compositor_create_surface(state->compositor);
 	assert(surface->surface);
@@ -449,6 +453,43 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 		struct ext_session_lock_surface_v1 *lock_surface, uint32_t serial,
 		uint32_t width, uint32_t height) {
 	struct swaylock_surface *surface = data;
+	uint32_t scale = surface->scale > 0 ? (uint32_t)surface->scale : 1;
+	uint32_t expected_w = width * scale;
+	uint32_t expected_h = height * scale;
+	if (surface->prerendered_buffer != NULL &&
+			surface->prerendered_buffer->width == expected_w &&
+			surface->prerendered_buffer->height == expected_h) {
+		surface->width = width;
+		surface->height = height;
+		struct pool_buffer *bg = surface->prerendered_buffer;
+		surface->prerendered_buffer = NULL;
+		wl_surface_set_buffer_scale(surface->surface, surface->scale);
+		wl_surface_attach(surface->surface, bg->buffer, 0, 0);
+		wl_surface_damage_buffer(surface->surface, 0, 0, INT32_MAX, INT32_MAX);
+		ext_session_lock_surface_v1_ack_configure(lock_surface, serial);
+		arm_fade_frame_callback(surface);
+		if (surface->prerendered_indicator != NULL) {
+			struct pool_buffer *ind = surface->prerendered_indicator;
+			surface->prerendered_indicator = NULL;
+			wl_subsurface_set_position(surface->subsurface,
+					surface->prerendered_ind_x, surface->prerendered_ind_y);
+			wl_surface_set_buffer_scale(surface->child, surface->scale);
+			wl_surface_attach(surface->child, ind->buffer, 0, 0);
+			wl_surface_damage_buffer(surface->child, 0, 0, INT32_MAX, INT32_MAX);
+			wl_surface_commit(surface->child);
+		}
+		wl_surface_commit(surface->surface);
+		wl_display_flush(surface->state->display);
+		return;
+	}
+	if (surface->prerendered_buffer != NULL) {
+		surface->prerendered_buffer->busy = false;
+		surface->prerendered_buffer = NULL;
+	}
+	if (surface->prerendered_indicator != NULL) {
+		surface->prerendered_indicator->busy = false;
+		surface->prerendered_indicator = NULL;
+	}
 	if (surface->width != width || surface->height != height) {
 		free_surface_scaled_images(surface);
 	}
@@ -464,6 +505,7 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 	arm_fade_frame_callback(surface);
 	wl_surface_commit(surface->surface);
 	render_frame(surface);
+	wl_display_flush(surface->state->display);
 }
 
 static const struct ext_session_lock_surface_v1_listener ext_session_lock_surface_v1_listener = {
@@ -536,7 +578,11 @@ static void handle_wl_output_geometry(void *data, struct wl_output *wl_output,
 
 static void handle_wl_output_mode(void *data, struct wl_output *output,
 		uint32_t flags, int32_t width, int32_t height, int32_t refresh) {
-	// Who cares
+	struct swaylock_surface *surface = data;
+	if ((flags & WL_OUTPUT_MODE_CURRENT) && width > 0 && height > 0) {
+		surface->mode_width = (uint32_t)width;
+		surface->mode_height = (uint32_t)height;
+	}
 }
 
 static void handle_wl_output_scale(void *data, struct wl_output *output,
@@ -2029,6 +2075,37 @@ static void wait_for_prelock_events(struct swaylock_state *state, int timeout_ms
 	}
 }
 
+static void prepare_surfaces_before_lock(struct swaylock_state *state) {
+	struct swaylock_surface *surface;
+	wl_list_for_each(surface, &state->surfaces, link) {
+		if (state->args.allow_fade && state->args.fade_in &&
+				surface->screencopy.original_image != NULL) {
+			surface->fade.target_time = state->args.fade_in;
+		}
+		if (!surface->image) {
+			surface->image = select_image(state, surface);
+		}
+		uint32_t buf_w = 0, buf_h = 0;
+		if (surface->screencopy.original_image != NULL) {
+			buf_w = (uint32_t)cairo_image_surface_get_width(
+					surface->screencopy.original_image);
+			buf_h = (uint32_t)cairo_image_surface_get_height(
+					surface->screencopy.original_image);
+		} else if (surface->mode_width > 0 && surface->mode_height > 0) {
+			bool rotated = surface->transform == WL_OUTPUT_TRANSFORM_90 ||
+					surface->transform == WL_OUTPUT_TRANSFORM_270 ||
+					surface->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+					surface->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+			buf_w = rotated ? surface->mode_height : surface->mode_width;
+			buf_h = rotated ? surface->mode_width : surface->mode_height;
+		}
+		if (buf_w > 0 && buf_h > 0) {
+			prerender_surface(surface, buf_w, buf_h);
+		}
+	}
+	wl_display_flush(state->display);
+}
+
 int main(int argc, char **argv) {
 	log_init(argc, argv);
 	initialize_pw_backend(argc, argv);
@@ -2180,6 +2257,8 @@ int main(int argc, char **argv) {
 				iter_image->cairo_surface, &state, 1);
 	}
 
+	prepare_surfaces_before_lock(&state);
+
 	state.eventloop = loop_create();
 	loop_add_fd(state.eventloop, wl_display_get_fd(state.display), POLLIN,
 			display_in, NULL);
@@ -2195,25 +2274,22 @@ int main(int argc, char **argv) {
 	} else if (state.layer_shell && state.input_inhibit_manager) {
 		swaylock_log(LOG_DEBUG, "Using wlr-layer-shell + wlr-input-inhibitor");
 		zwlr_input_inhibit_manager_v1_get_inhibitor(state.input_inhibit_manager);
+		if (wl_display_roundtrip(state.display) == -1) {
+			free(state.args.font);
+			swaylock_log(LOG_ERROR, "Exiting - failed to inhibit input:"
+					" is another lockscreen already running?");
+			return 2;
+		}
 	} else {
 		swaylock_log(LOG_ERROR, "Missing ext-session-lock-v1, wlr-layer-shell "
 				"and wlr-input-inhibitor");
 		return 1;
 	}
 
-	if (wl_display_roundtrip(state.display) == -1) {
-		free(state.args.font);
-		if (state.input_inhibit_manager) {
-			swaylock_log(LOG_ERROR, "Exiting - failed to inhibit input:"
-					" is another lockscreen already running?");
-			return 2;
-		}
-		return 1;
-	}
-
 	wl_list_for_each(surface, &state.surfaces, link) {
 		create_surface(surface);
 	}
+	wl_display_flush(state.display);
 
 	while (any_surface_events_pending(&state)) {
 		if (wl_display_roundtrip(state.display) == -1) {

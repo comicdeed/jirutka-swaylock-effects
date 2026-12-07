@@ -69,19 +69,17 @@ static void timetext(struct swaylock_surface *surface, char **tstr, char **dstr)
 	setlocale(LC_TIME, prevloc);
 }
 
-void render_frame_background(struct swaylock_surface *surface, bool commit) {
+static struct pool_buffer *draw_frame_background_buffer(
+		struct swaylock_surface *surface, int buffer_width, int buffer_height) {
 	struct swaylock_state *state = surface->state;
-
-	int buffer_width = surface->width * surface->scale;
-	int buffer_height = surface->height * surface->scale;
-	if (buffer_width == 0 || buffer_height == 0) {
-		return; // not yet configured
+	if (buffer_width <= 0 || buffer_height <= 0) {
+		return NULL;
 	}
 
 	struct pool_buffer *buffer = get_next_buffer(state->shm,
 			surface->buffers, buffer_width, buffer_height);
 	if (buffer == NULL) {
-		return;
+		return NULL;
 	}
 
 	cairo_t *cairo = buffer->cairo;
@@ -130,6 +128,17 @@ void render_frame_background(struct swaylock_surface *surface, bool commit) {
 	}
 	cairo_restore(cairo);
 	cairo_identity_matrix(cairo);
+	return buffer;
+}
+
+void render_frame_background(struct swaylock_surface *surface, bool commit) {
+	int buffer_width = surface->width * surface->scale;
+	int buffer_height = surface->height * surface->scale;
+	struct pool_buffer *buffer = draw_frame_background_buffer(
+			surface, buffer_width, buffer_height);
+	if (buffer == NULL) {
+		return;
+	}
 
 	wl_surface_set_buffer_scale(surface->surface, surface->scale);
 	wl_surface_attach(surface->surface, buffer->buffer, 0, 0);
@@ -148,11 +157,13 @@ void render_background_fade(struct swaylock_surface *surface, uint32_t time) {
 	render_frame_background(surface, false);
 }
 
-void render_frame(struct swaylock_surface *surface) {
+static struct pool_buffer *draw_indicator_buffer(struct swaylock_surface *surface,
+		uint32_t surf_width, uint32_t surf_height, int *out_xpos, int *out_ypos) {
 	struct swaylock_state *state = surface->state;
+	int32_t scale = surface->scale > 0 ? surface->scale : 1;
 
-	int arc_radius = state->args.radius * surface->scale;
-	int arc_thickness = state->args.thickness * surface->scale;
+	int arc_radius = state->args.radius * scale;
+	int arc_thickness = state->args.thickness * scale;
 	int buffer_diameter = (arc_radius + arc_thickness) * 2;
 
 	int buffer_width = surface->indicator_width;
@@ -166,26 +177,31 @@ void render_frame(struct swaylock_surface *surface) {
 	// Center the indicator unless overridden by the user
 	if (state->args.override_indicator_x_position) {
 		subsurf_xpos = state->args.indicator_x_position -
-			buffer_width / (2 * surface->scale) + 2 / surface->scale;
+			buffer_width / (2 * scale) + 2 / scale;
 	} else {
-		subsurf_xpos = surface->width / 2 -
-			buffer_width / (2 * surface->scale) + 2 / surface->scale;
+		subsurf_xpos = (int)surf_width / 2 -
+			buffer_width / (2 * scale) + 2 / scale;
 	}
 
 	if (state->args.override_indicator_y_position) {
 		subsurf_ypos = state->args.indicator_y_position -
 			(state->args.radius + state->args.thickness);
 	} else {
-		subsurf_ypos = surface->height / 2 -
+		subsurf_ypos = (int)surf_height / 2 -
 			(state->args.radius + state->args.thickness);
 	}
 
-	wl_subsurface_set_position(surface->subsurface, subsurf_xpos, subsurf_ypos);
+	if (out_xpos) {
+		*out_xpos = subsurf_xpos;
+	}
+	if (out_ypos) {
+		*out_ypos = subsurf_ypos;
+	}
 
 	struct pool_buffer *buffer = get_next_buffer(state->shm,
 			surface->indicator_buffers, buffer_width, buffer_height);
 	if (buffer == NULL) {
-		return;
+		return NULL;
 	}
 
 	cairo_t *cairo = buffer->cairo;
@@ -498,14 +514,42 @@ void render_frame(struct swaylock_surface *surface) {
 		destroy_buffer(buffer);
 		surface->indicator_width = new_width;
 		surface->indicator_height = new_height;
-		render_frame(surface);
+		return draw_indicator_buffer(surface, surf_width, surf_height,
+				out_xpos, out_ypos);
+	}
+
+	return buffer;
+}
+
+void render_frame(struct swaylock_surface *surface) {
+	int subsurf_xpos = 0;
+	int subsurf_ypos = 0;
+	struct pool_buffer *buffer = draw_indicator_buffer(surface,
+			surface->width, surface->height, &subsurf_xpos, &subsurf_ypos);
+	if (buffer == NULL) {
 		return;
 	}
 
+	wl_subsurface_set_position(surface->subsurface, subsurf_xpos, subsurf_ypos);
 	wl_surface_set_buffer_scale(surface->child, surface->scale);
 	wl_surface_attach(surface->child, buffer->buffer, 0, 0);
 	wl_surface_damage_buffer(surface->child, 0, 0, INT32_MAX, INT32_MAX);
 	wl_surface_commit(surface->child);
 
 	wl_surface_commit(surface->surface);
+}
+
+void prerender_surface(struct swaylock_surface *surface,
+		uint32_t buf_width, uint32_t buf_height) {
+	int32_t scale = surface->scale > 0 ? surface->scale : 1;
+	if (buf_width == 0 || buf_height == 0 ||
+			(buf_width % (uint32_t)scale) != 0 ||
+			(buf_height % (uint32_t)scale) != 0) {
+		return;
+	}
+	surface->prerendered_buffer = draw_frame_background_buffer(
+			surface, (int)buf_width, (int)buf_height);
+	surface->prerendered_indicator = draw_indicator_buffer(surface,
+			buf_width / (uint32_t)scale, buf_height / (uint32_t)scale,
+			&surface->prerendered_ind_x, &surface->prerendered_ind_y);
 }
