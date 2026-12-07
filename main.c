@@ -257,11 +257,23 @@ static void destroy_screencopy_buffer(struct swaylock_surface *surface) {
 	}
 }
 
+static void free_surface_scaled_images(struct swaylock_surface *surface) {
+	if (surface->scaled_image != NULL) {
+		cairo_surface_destroy(surface->scaled_image);
+		surface->scaled_image = NULL;
+	}
+	if (surface->screencopy.scaled_image != NULL) {
+		cairo_surface_destroy(surface->screencopy.scaled_image);
+		surface->screencopy.scaled_image = NULL;
+	}
+}
+
 static void destroy_surface(struct swaylock_surface *surface) {
 	swaylock_log(LOG_DEBUG, "Destroy surface for output %s", surface->output_name);
 
 	wl_list_remove(&surface->link);
 	destroy_screencopy_buffer(surface);
+	free_surface_scaled_images(surface);
 	if (surface->screencopy.original_image != NULL) {
 		cairo_surface_destroy(surface->screencopy.original_image);
 		surface->screencopy.original_image = NULL;
@@ -369,6 +381,17 @@ static void notify_ready(struct swaylock_state *state) {
 	state->args.ready_fd = -1;
 }
 
+static const struct wl_callback_listener surface_frame_listener;
+
+static void arm_fade_frame_callback(struct swaylock_surface *surface) {
+	if (!fade_is_complete(&surface->fade) && !surface->frame_pending) {
+		struct wl_callback *callback = wl_surface_frame(surface->surface);
+		wl_callback_add_listener(callback, &surface_frame_listener, surface);
+		surface->frame_pending = true;
+		surface->dirty = true;
+	}
+}
+
 static void initially_render_surface(struct swaylock_surface *surface) {
 	swaylock_log(LOG_DEBUG, "Surface for output %s ready", surface->output_name);
 	if (surface_is_opaque(surface) &&
@@ -382,7 +405,9 @@ static void initially_render_surface(struct swaylock_surface *surface) {
 	}
 
 	if (!surface->state->ext_session_lock_v1) {
-		render_frame_background(surface, true);
+		render_frame_background(surface, false);
+		arm_fade_frame_callback(surface);
+		wl_surface_commit(surface->surface);
 		render_frame(surface);
 		notify_ready(surface->state);
 	}
@@ -393,6 +418,9 @@ static void layer_surface_configure(void *data,
 		uint32_t serial, uint32_t width, uint32_t height) {
 	swaylock_trace();
 	struct swaylock_surface *surface = data;
+	if (surface->width != width || surface->height != height) {
+		free_surface_scaled_images(surface);
+	}
 	surface->width = width;
 	surface->height = height;
 	surface->indicator_width = 0;
@@ -421,6 +449,9 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 		struct ext_session_lock_surface_v1 *lock_surface, uint32_t serial,
 		uint32_t width, uint32_t height) {
 	struct swaylock_surface *surface = data;
+	if (surface->width != width || surface->height != height) {
+		free_surface_scaled_images(surface);
+	}
 	surface->width = width;
 	surface->height = height;
 	surface->indicator_width = 0;
@@ -430,6 +461,7 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 	// to send the ACK first and then commit.
 	render_frame_background(surface, false);
 	ext_session_lock_surface_v1_ack_configure(lock_surface, serial);
+	arm_fade_frame_callback(surface);
 	wl_surface_commit(surface->surface);
 	render_frame(surface);
 }
@@ -437,8 +469,6 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 static const struct ext_session_lock_surface_v1_listener ext_session_lock_surface_v1_listener = {
 	.configure = ext_session_lock_surface_v1_handle_configure,
 };
-
-static const struct wl_callback_listener surface_frame_listener;
 
 static void surface_frame_handle_done(void *data, struct wl_callback *callback,
 		uint32_t time) {
@@ -513,6 +543,9 @@ static void handle_wl_output_scale(void *data, struct wl_output *output,
 		int32_t factor) {
 	swaylock_trace();
 	struct swaylock_surface *surface = data;
+	if (surface->scale != factor) {
+		free_surface_scaled_images(surface);
+	}
 	surface->scale = factor;
 	if (surface->state->run_display) {
 		damage_surface(surface);
@@ -1843,6 +1876,10 @@ static void end_allow_fade_period(void *data) {
 			cairo_surface_destroy(surface->screencopy.original_image);
 			surface->screencopy.original_image = NULL;
 		}
+		if (surface->screencopy.scaled_image != NULL) {
+			cairo_surface_destroy(surface->screencopy.scaled_image);
+			surface->screencopy.scaled_image = NULL;
+		}
 		if (was_incomplete && surface->width > 0 && surface->height > 0) {
 			render_frame_background(surface, true);
 			render_frame(surface);
@@ -2187,7 +2224,7 @@ int main(int argc, char **argv) {
 	loop_add_timer(state.eventloop, 1000, timer_render, &state);
 
 	if (state.args.fade_in) {
-		loop_add_timer(state.eventloop, state.args.fade_in, end_allow_fade_period, &state);
+		loop_add_timer(state.eventloop, state.args.fade_in + 250, end_allow_fade_period, &state);
 	}
 
 	if (state.args.daemonize && state.args.fade_in) {

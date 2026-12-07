@@ -102,12 +102,14 @@ void render_frame_background(struct swaylock_surface *surface, bool commit) {
 			}
 			render_background_image(cairo, surface->scaled_image, 1);
 		} else {
-			if (!surface->screencopy.scaled_image) {
+			if (!surface->screencopy.scaled_image && surface->screencopy.original_image) {
 				surface->screencopy.scaled_image =
 					scale_background_image(surface->screencopy.original_image,
 						 state->args.mode, buffer_width, buffer_height);
 			}
-			render_background_image(cairo, surface->screencopy.scaled_image, 1);
+			if (surface->screencopy.scaled_image) {
+				render_background_image(cairo, surface->screencopy.scaled_image, 1);
+			}
 			if (!surface->scaled_image) {
 				surface->scaled_image =
 					scale_background_image(surface->image, state->args.mode,
@@ -115,6 +117,16 @@ void render_frame_background(struct swaylock_surface *surface, bool commit) {
 			}
 			render_background_image(cairo, surface->scaled_image, surface->fade.alpha);
 		}
+	} else if (!fade_is_complete(&surface->fade) && surface->screencopy.original_image != NULL) {
+		cairo_set_operator(cairo, CAIRO_OPERATOR_OVER);
+		if (!surface->screencopy.scaled_image) {
+			surface->screencopy.scaled_image =
+				scale_background_image(surface->screencopy.original_image,
+					BACKGROUND_MODE_FILL, buffer_width, buffer_height);
+		}
+		render_background_image(cairo, surface->screencopy.scaled_image, 1);
+		cairo_set_source_u32(cairo, state->args.colors.background);
+		cairo_paint_with_alpha(cairo, surface->fade.alpha);
 	}
 	cairo_restore(cairo);
 	cairo_identity_matrix(cairo);
@@ -133,9 +145,7 @@ void render_background_fade(struct swaylock_surface *surface, uint32_t time) {
 	}
 
 	fade_update(&surface->fade, time);
-
-	render_frame_background(surface, true);
-	render_frame(surface);
+	render_frame_background(surface, false);
 }
 
 void render_frame(struct swaylock_surface *surface) {
@@ -206,6 +216,11 @@ void render_frame(struct swaylock_surface *surface) {
 	bool upstream_show_indicator =
 		state->args.show_indicator && (state->auth_state != AUTH_STATE_IDLE ||
 			state->args.indicator_idle_visible);
+
+	bool fading = !fade_is_complete(&surface->fade);
+	if (fading) {
+		cairo_push_group(cairo);
+	}
 
 	if (state->args.indicator ||
 			(upstream_show_indicator && state->auth_state != AUTH_STATE_GRACE)) {
@@ -468,6 +483,11 @@ void render_frame(struct swaylock_surface *surface) {
 				new_width = extents.width + 2 * box_padding;
 			}
 		}
+	}
+
+	if (fading) {
+		cairo_pop_group_to_source(cairo);
+		cairo_paint_with_alpha(cairo, surface->fade.alpha);
 	}
 
 	// Ensure buffer size is multiple of buffer scale - required by protocol
